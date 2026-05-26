@@ -45,6 +45,10 @@ class BaseAgent(ABC):
         self._running = False
 
     def set_metadata(self, key: str, value: Any) -> None:
+        if not isinstance(key, str) or not key:
+            raise ValueError(
+                f"Metadata key must be a non-empty string, got {type(key).__name__}: {key!r}"
+            )
         self._metadata[key] = value
 
     def get_metadata(self, key: str, default: Any = None) -> Any:
