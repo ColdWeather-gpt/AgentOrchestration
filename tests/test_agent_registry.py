@@ -1,5 +1,5 @@
 import pytest
-from src.agent.registry import AgentRegistry, AgentStatus
+from src.agent.registry import AgentRegistry, AgentStatus, AgentAuthError
 
 
 class TestAgentRegistry:
@@ -48,110 +48,202 @@ class TestAgentRegistry:
     def test_delete_nonexistent_agent(self):
         assert not self.registry.delete("nonexistent-id")
 
-# 2019-01-23T10:28:57 update
 
-# 2019-01-28T18:15:57 update
+class TestAuthorizationCacheRecheck:
+    """Coverage for bounty #4540: recheck authorization on cached resolution."""
 
-# 2019-02-22T11:46:37 update
+    def setup_method(self):
+        self.registry = AgentRegistry()
 
-# 2019-03-27T14:43:52 update
+    # ── Auth cache: recheck after invalidation ──────────────────────────
 
-# 2019-04-12T16:58:25 update
+    def test_auth_cache_is_fresh_on_first_get(self):
+        """After register, get() should populate the auth cache with fresh ops."""
+        aid = self.registry.register("a1", "worker.processor")
+        ops = self.registry._recheck_authorization(self.registry._agents[aid])
+        assert "read" in ops
+        assert "update" in ops
+        assert "delete" in ops
 
-# 2019-05-27T15:15:18 update
+    def test_auth_cache_invalidated_on_status_change(self):
+        """Changing status bumps auth_version, so subsequent get() re-evaluates."""
+        aid = self.registry.register("a1", "worker.processor")
+        # Cache the initial ops
+        ops_before = self.registry._recheck_authorization(self.registry._agents[aid])
+        assert "execute" not in ops_before  # PENDING cannot execute
 
-# 2019-07-17T14:36:58 update
+        self.registry.update_status(aid, AgentStatus.RUNNING)
+        # After status change, cache should be stale and re-evaluated on next access
+        ops_after = self.registry._recheck_authorization(self.registry._agents[aid])
+        assert "execute" in ops_after  # RUNNING can execute
 
-# 2019-09-06T12:29:31 update
+    def test_get_triggers_recheck_after_status_change(self):
+        """Calling get() after a status change returns fresh auth without stale cache."""
+        aid = self.registry.register("a1", "worker.processor")
+        # First get populates cache
+        self.registry.get(aid)
+        # Change status
+        self.registry.update_status(aid, AgentStatus.RUNNING)
+        # Second get should see updated state (and recheck)
+        agent = self.registry.get(aid)
+        assert agent["status"] == "running"
+        assert self.registry.check_authorized(aid, "execute") is True
 
-# 2019-11-27T17:43:26 update
+    def test_auth_cache_invalidated_on_config_change(self):
+        """Config changes also bump auth_version and invalidate cache."""
+        aid = self.registry.register("a1", "worker.processor")
+        version_before = self.registry._auth_version
+        self.registry.update_config(aid, {"key": "value"})
+        assert self.registry._auth_version > version_before
+        # Cache entry should be gone
+        assert aid not in self.registry._auth_cache
 
-# 2019-11-28T08:42:43 update
+    # ── Permission transitions ──────────────────────────────────────────
 
-# 2019-12-03T20:34:02 update
+    def test_pending_to_running_allowed(self):
+        aid = self.registry.register("a1", "worker.processor")
+        assert self.registry.update_status(aid, AgentStatus.RUNNING) is True
 
-# 2019-12-26T08:15:09 update
+    def test_pending_to_failed_allowed(self):
+        aid = self.registry.register("a1", "worker.processor")
+        assert self.registry.update_status(aid, AgentStatus.FAILED) is True
 
-# 2020-01-07T09:36:32 update
+    def test_pending_to_stopped_allowed(self):
+        aid = self.registry.register("a1", "worker.processor")
+        assert self.registry.update_status(aid, AgentStatus.STOPPED) is True
 
-# 2020-01-10T12:44:52 update
+    def test_running_to_paused_allowed(self):
+        aid = self.registry.register("a1", "worker.processor")
+        self.registry.update_status(aid, AgentStatus.RUNNING)
+        assert self.registry.update_status(aid, AgentStatus.PAUSED) is True
 
-# 2020-07-05T19:33:32 update
+    def test_running_to_terminated_allowed(self):
+        aid = self.registry.register("a1", "worker.processor")
+        self.registry.update_status(aid, AgentStatus.RUNNING)
+        assert self.registry.update_status(aid, AgentStatus.TERMINATED) is True
 
-# 2020-07-07T14:16:11 update
+    def test_pending_to_terminated_denied(self):
+        """PENDING -> TERMINATED is not a valid transition."""
+        aid = self.registry.register("a1", "worker.processor")
+        with pytest.raises(AgentAuthError):
+            self.registry.update_status(aid, AgentStatus.TERMINATED)
 
-# 2020-07-28T08:29:39 update
+    def test_terminated_has_no_transitions(self):
+        """TERMINATED is a sink state — no transitions out."""
+        aid = self.registry.register("a1", "worker.processor")
+        self.registry.update_status(aid, AgentStatus.RUNNING)
+        self.registry.update_status(aid, AgentStatus.TERMINATED)
+        for target in AgentStatus:
+            with pytest.raises(AgentAuthError):
+                self.registry.update_status(aid, target)
 
-# 2020-08-26T18:58:21 update
+    def test_failed_to_terminated_allowed(self):
+        aid = self.registry.register("a1", "worker.processor")
+        self.registry.update_status(aid, AgentStatus.FAILED)
+        assert self.registry.update_status(aid, AgentStatus.TERMINATED) is True
 
-# 2020-08-28T09:50:37 update
+    def test_failed_to_running_denied(self):
+        """FAILED -> RUNNING is not a direct transition (must go through PENDING)."""
+        aid = self.registry.register("a1", "worker.processor")
+        self.registry.update_status(aid, AgentStatus.FAILED)
+        with pytest.raises(AgentAuthError):
+            self.registry.update_status(aid, AgentStatus.RUNNING)
 
-# 2020-09-17T15:23:33 update
+    def test_failed_to_pending_allowed(self):
+        aid = self.registry.register("a1", "worker.processor")
+        self.registry.update_status(aid, AgentStatus.FAILED)
+        assert self.registry.update_status(aid, AgentStatus.PENDING) is True
 
-# 2020-09-23T16:22:24 update
+    # ── check_authorized ────────────────────────────────────────────────
 
-# 2020-10-14T13:27:24 update
+    def test_check_authorized_read(self):
+        aid = self.registry.register("a1", "worker.processor")
+        assert self.registry.check_authorized(aid, "read") is True
 
-# 2020-11-20T11:40:04 update
+    def test_check_authorized_execute_on_pending(self):
+        aid = self.registry.register("a1", "worker.processor")
+        assert self.registry.check_authorized(aid, "execute") is False
 
-# 2020-12-10T13:55:01 update
+    def test_check_authorized_execute_on_running(self):
+        aid = self.registry.register("a1", "worker.processor")
+        self.registry.update_status(aid, AgentStatus.RUNNING)
+        assert self.registry.check_authorized(aid, "execute") is True
 
-# 2020-12-25T20:33:02 update
+    def test_check_authorized_execute_on_terminated(self):
+        aid = self.registry.register("a1", "worker.processor")
+        self.registry.update_status(aid, AgentStatus.RUNNING)
+        self.registry.update_status(aid, AgentStatus.TERMINATED)
+        assert self.registry.check_authorized(aid, "execute") is False
 
-# 2021-03-22T19:53:48 update
+    def test_check_authorized_nonexistent(self):
+        assert self.registry.check_authorized("no-such-id", "read") is False
 
-# 2021-03-26T15:02:19 update
+    def test_check_authorized_update_on_terminated(self):
+        aid = self.registry.register("a1", "worker.processor")
+        self.registry.update_status(aid, AgentStatus.RUNNING)
+        self.registry.update_status(aid, AgentStatus.TERMINATED)
+        assert self.registry.check_authorized(aid, "update") is False
 
-# 2021-07-16T20:24:40 update
+    def test_check_authorized_delete_on_terminated(self):
+        aid = self.registry.register("a1", "worker.processor")
+        self.registry.update_status(aid, AgentStatus.RUNNING)
+        self.registry.update_status(aid, AgentStatus.TERMINATED)
+        assert self.registry.check_authorized(aid, "delete") is False
 
-# 2021-07-22T13:19:23 update
+    # ── Regression: stale cache does not survive resolution ─────────────
 
-# 2021-08-16T19:11:26 update
+    def test_stale_cache_rechecked_on_list(self):
+        """list() should trigger recheck for every returned agent."""
+        aid = self.registry.register("a1", "worker.processor")
+        # Prime cache via get()
+        self.registry.get(aid)
+        # Change status behind the scenes
+        self.registry.update_status(aid, AgentStatus.RUNNING)
+        # list() should re-evaluate
+        agents = self.registry.list()
+        assert len(agents) == 1
+        assert agents[0]["status"] == "running"
 
-# 2021-10-02T13:32:20 update
+    def test_multiple_agents_cache_independence(self):
+        """Cache entries for different agents should not interfere."""
+        a1 = self.registry.register("a1", "worker.processor")
+        a2 = self.registry.register("a2", "monitor.watcher")
+        self.registry.get(a1)
+        self.registry.get(a2)
+        # Change only a1
+        self.registry.update_status(a1, AgentStatus.RUNNING)
+        # a1's cache should be invalidated
+        assert a1 not in self.registry._auth_cache
+        # a2's cache should still be intact
+        assert a2 in self.registry._auth_cache
 
-# 2021-10-23T18:31:31 update
+    def test_cache_version_tracking(self):
+        """Auth cache version tracks registry auth_version."""
+        aid = self.registry.register("a1", "worker.processor")
+        self.registry.get(aid)
+        assert self.registry._auth_cache_version[aid] == self.registry._auth_version
+        # Bump version by changing status
+        self.registry.update_status(aid, AgentStatus.RUNNING)
+        # Cache entry removed
+        assert aid not in self.registry._auth_cache_version
+        # Re-accessing restores it with new version
+        self.registry.get(aid)
+        assert self.registry._auth_cache_version[aid] == self.registry._auth_version
 
-# 2021-10-29T13:55:10 update
+    # ── Edge cases ──────────────────────────────────────────────────────
 
-# 2022-07-31T17:35:39 update
+    def test_delete_clears_auth_entirely(self):
+        aid = self.registry.register("a1", "worker.processor")
+        self.registry.get(aid)
+        self.registry.delete(aid)
+        assert aid not in self.registry._auth_cache
+        assert self.registry.get(aid) is None
 
-# 2022-09-27T09:32:34 update
-
-# 2022-11-07T14:44:52 update
-
-# 2023-01-23T14:07:09 update
-
-# 2023-03-16T15:23:38 update
-
-# 2023-07-03T18:33:44 update
-
-# 2023-07-27T09:35:11 update
-
-# 2023-11-16T11:22:59 update
-
-# 2023-12-20T14:25:29 update
-
-# 2024-03-07T17:32:49 update
-
-# 2024-04-10T10:50:42 update
-
-# 2024-06-19T19:57:49 update
-
-# 2024-12-05T18:02:46 update
-
-# 2025-01-15T16:13:24 update
-
-# 2025-03-12T20:58:57 update
-
-# 2025-06-24T20:33:23 update
-
-# 2025-08-25T10:56:35 update
-
-# 2025-09-12T17:09:51 update
-
-# 2025-10-06T20:01:10 update
-
-# 2025-10-14T11:48:40 update
-
-# 2026-01-29T13:09:29 update
+    def test_update_config_maintains_status_auth(self):
+        aid = self.registry.register("a1", "worker.processor")
+        self.registry.update_status(aid, AgentStatus.RUNNING)
+        self.registry.update_config(aid, {"timeout": 30})
+        # After config change, auth cache was invalidated, but recheck
+        # should still see RUNNING status
+        assert self.registry.check_authorized(aid, "execute") is True
+        assert self.registry.get(aid)["status"] == "running"
