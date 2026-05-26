@@ -1,5 +1,11 @@
+"""Tests for MetricsCollector — metric name validation and sanitization."""
+
+import re
+import time
+
 import pytest
-from src.common.metrics import MetricsCollector
+
+from src.common.metrics import MetricsCollector, MetricNameError, METRIC_NAME_RE
 
 
 class TestMetricsCollector:
@@ -26,113 +32,194 @@ class TestMetricsCollector:
 
     def test_timer(self):
         self.metrics.start_timer("operation")
-        import time
         time.sleep(0.01)
         duration = self.metrics.stop_timer("operation")
         assert duration > 0.005
 
-# 2019-07-16T09:29:21 update
 
-# 2019-09-09T13:35:42 update
+class TestMetricNameValidation:
+    """Coverage for bounty #4548: validate and sanitize metric names."""
 
-# 2019-09-27T12:32:57 update
+    def setup_method(self):
+        self.metrics = MetricsCollector()
 
-# 2019-10-31T18:15:44 update
+    # ── Valid names ─────────────────────────────────────────────────────
 
-# 2019-12-03T08:48:09 update
+    def test_valid_simple_name(self):
+        self.metrics.increment("requests")
+        assert "requests" in self.metrics.snapshot()["counters"]
 
-# 2019-12-12T14:59:28 update
+    def test_valid_dotted_name(self):
+        self.metrics.increment("db.query.duration")
+        assert "db.query.duration" in self.metrics.snapshot()["counters"]
 
-# 2019-12-17T08:03:25 update
+    def test_valid_with_underscores(self):
+        self.metrics.gauge("memory_usage_bytes", 1024)
+        assert "memory_usage_bytes" in self.metrics.snapshot()["gauges"]
 
-# 2020-03-13T11:30:29 update
+    def test_valid_single_segment(self):
+        self.metrics.observe("latency", 0.1)
+        assert "latency" in self.metrics.snapshot()["histograms"]
 
-# 2020-03-18T08:01:30 update
+    # ── Invalid names ───────────────────────────────────────────────────
 
-# 2020-04-15T20:08:39 update
+    def test_rejects_empty_name(self):
+        with pytest.raises(MetricNameError):
+            self.metrics.increment("")
 
-# 2020-04-15T17:28:05 update
+    def test_rejects_name_with_spaces(self):
+        with pytest.raises(MetricNameError):
+            self.metrics.increment("bad name")
 
-# 2020-10-05T20:20:34 update
+    def test_rejects_name_with_special_chars(self):
+        with pytest.raises(MetricNameError):
+            self.metrics.increment("bad@metric!")
 
-# 2020-10-20T13:35:37 update
+    def test_rejects_name_starting_with_digit(self):
+        with pytest.raises(MetricNameError):
+            self.metrics.increment("1st_metric")
 
-# 2020-11-13T10:55:30 update
+    def test_rejects_name_with_trailing_digits(self):
+        """Names ending in 3+ digits look like environment identifiers."""
+        with pytest.raises(MetricNameError):
+            self.metrics.increment("node_pod_12345")
 
-# 2021-05-30T18:22:53 update
+    def test_rejects_purely_numeric_segment(self):
+        with pytest.raises(MetricNameError):
+            self.metrics.increment("pod.12345.cpu")
 
-# 2021-06-10T12:21:04 update
+    def test_rejects_name_over_256_chars(self):
+        with pytest.raises(MetricNameError):
+            self.metrics.increment("a." * 130 + "b")
 
-# 2021-07-30T14:21:13 update
+    def test_increment_only_valid_names(self):
+        """Only valid metric names should be recorded."""
+        with pytest.raises(MetricNameError):
+            self.metrics.increment("")
+        # Valid names still work
+        self.metrics.increment("valid.metric")
+        assert self.metrics.snapshot()["counters"]["valid.metric"] == 1
 
-# 2021-10-12T09:49:50 update
+    # ── Default sanitization ────────────────────────────────────────────
 
-# 2021-10-14T18:38:30 update
+    def test_sanitizer_masks_trailing_digits_in_segment(self):
+        """Segments ending in 3+ digits get <id> in snapshot output."""
+        metrics = MetricsCollector(name_policy=lambda n: True)
+        metrics.increment("node_pod.temp_12345")
+        snapshot = metrics.snapshot()
+        assert "node_pod.temp_<id>" in snapshot["counters"]
+        assert "node_pod.temp_12345" not in snapshot["counters"]
 
-# 2021-11-04T15:10:57 update
+    def test_sanitizer_masks_env_identifiers_in_snapshot(self):
+        """Default sanitizer masks trailing digit sequences in snapshot."""
+        # Use a valid metric, then manually set a counter with an env-like name
+        # The sanitizer only runs on snapshot output, so we need to record
+        # with the raw name and check the output.
+        metrics = MetricsCollector(name_policy=lambda n: True)  # Accept anything
+        metrics.increment("node_pod_12345.cpu")
+        snapshot = metrics.snapshot()
+        # The segment "node_pod_12345" should be sanitized to "node_pod_<id>"
+        assert "node_pod_<id>.cpu" in snapshot["counters"]
+        assert "node_pod_12345.cpu" not in snapshot["counters"]
 
-# 2021-11-11T12:24:53 update
+    def test_sanitizer_preserves_clean_names(self):
+        """Clean metric names are not modified by the default sanitizer."""
+        self.metrics.increment("requests.total")
+        self.metrics.increment("db.query.ok")
+        snapshot = self.metrics.snapshot()
+        assert "requests.total" in snapshot["counters"]
+        assert "db.query.ok" in snapshot["counters"]
 
-# 2022-02-01T18:07:05 update
+    def test_sanitizer_masks_pid_suffixes(self):
+        metrics = MetricsCollector(name_policy=lambda n: True)
+        metrics.gauge("process_12345.memory", 85.5)
+        snapshot = metrics.snapshot()
+        assert "process_<id>.memory" in snapshot["gauges"]
 
-# 2022-05-07T10:41:46 update
+    def test_histogram_names_also_sanitized(self):
+        metrics = MetricsCollector(name_policy=lambda n: True)
+        metrics.observe("http_8080.latency", 0.5)
+        snapshot = metrics.snapshot()
+        assert "http_<id>.latency" in snapshot["histograms"]
 
-# 2022-08-03T13:03:09 update
+    # ── Custom sanitizer ────────────────────────────────────────────────
 
-# 2022-11-03T20:27:13 update
+    def test_custom_sanitizer(self):
+        def custom_sanitizer(name: str) -> str:
+            return name.replace("internal", "redacted")
+        metrics = MetricsCollector(sanitizer=custom_sanitizer)
+        metrics.increment("internal.secret.count")
+        snapshot = metrics.snapshot()
+        assert "redacted.secret.count" in snapshot["counters"]
+        assert "internal.secret.count" not in snapshot["counters"]
 
-# 2023-05-27T10:00:06 update
+    def test_swap_sanitizer_at_runtime(self):
+        self.metrics.increment("test.metric")
+        # Initially no sanitizer
+        snapshot_before = self.metrics.snapshot()
+        assert "test.metric" in snapshot_before["counters"]
+        # Set a sanitizer
+        self.metrics.set_sanitizer(lambda n: n + ".sanitized")
+        snapshot_after = self.metrics.snapshot()
+        assert "test.metric.sanitized" in snapshot_after["counters"]
+        # Clear sanitizer
+        self.metrics.set_sanitizer(None)
+        snapshot_cleared = self.metrics.snapshot()
+        assert "test.metric" in snapshot_cleared["counters"]
 
-# 2023-06-01T10:14:25 update
+    # ── Custom name policy ──────────────────────────────────────────────
 
-# 2023-06-06T19:51:40 update
+    def test_custom_name_policy_accepts_everything(self):
+        """A permissive policy allows all names."""
+        metrics = MetricsCollector(name_policy=lambda n: True)
+        metrics.increment("anything goes here!!@@##")
+        assert metrics.snapshot()["counters"]["anything goes here!!@@##"] == 1
 
-# 2023-06-12T16:26:47 update
+    def test_custom_name_policy_strict(self):
+        """A strict policy can reject names the default allows."""
+        def strict_policy(name: str) -> bool:
+            return bool(re.match(r"^[a-z]+(\.[a-z]+)*$", name))
+        metrics = MetricsCollector(name_policy=strict_policy)
+        metrics.increment("simple.name")
+        assert metrics.snapshot()["counters"]["simple.name"] == 1
+        with pytest.raises(MetricNameError):
+            metrics.increment("HasUpper.Case")
 
-# 2023-07-17T17:02:24 update
+    # ── Raw introspection (unsanitized) ─────────────────────────────────
 
-# 2023-08-14T20:12:12 update
+    def test_raw_counters_unsanitized(self):
+        metrics = MetricsCollector(name_policy=lambda n: True)
+        metrics.increment("node_12345.cpu")
+        raw = metrics.raw_counters()
+        assert "node_12345.cpu" in raw
+        assert "node_<id>.cpu" not in raw
 
-# 2023-10-04T09:11:52 update
+    # ── Edge cases ──────────────────────────────────────────────────────
 
-# 2023-11-30T11:55:21 update
+    def test_gauge_and_timer_also_validated(self):
+        with pytest.raises(MetricNameError):
+            self.metrics.gauge("bad gauge!", 1.0)
+        with pytest.raises(MetricNameError):
+            self.metrics.start_timer("bad timer!")
 
-# 2023-12-07T16:49:07 update
+    def test_concurrent_safety(self):
+        """Basic check that the lock doesn't prevent correct operations."""
+        self.metrics.increment("counter.a")
+        self.metrics.increment("counter.b")
+        self.metrics.gauge("gauge.x", 10)
+        self.metrics.observe("hist.y", 0.5)
+        snapshot = self.metrics.snapshot()
+        assert snapshot["counters"]["counter.a"] == 1
+        assert snapshot["counters"]["counter.b"] == 1
+        assert snapshot["gauges"]["gauge.x"] == 10
+        assert snapshot["histograms"]["hist.y"]["count"] == 1
 
-# 2024-03-20T17:08:53 update
-
-# 2024-07-21T20:27:36 update
-
-# 2024-09-10T09:59:33 update
-
-# 2024-09-17T18:56:50 update
-
-# 2024-10-21T20:05:15 update
-
-# 2024-10-28T15:35:37 update
-
-# 2024-12-27T12:41:28 update
-
-# 2025-04-04T20:26:10 update
-
-# 2025-04-18T10:04:49 update
-
-# 2025-05-07T18:10:13 update
-
-# 2025-07-17T09:36:24 update
-
-# 2025-09-10T15:28:48 update
-
-# 2025-09-16T09:18:42 update
-
-# 2025-12-03T18:09:40 update
-
-# 2026-01-12T13:23:49 update
-
-# 2026-02-17T11:42:41 update
-
-# 2026-02-20T19:39:10 update
-
-# 2026-03-24T19:28:19 update
-
-# 2026-04-10T18:10:10 update
+    def test_regex_pattern_in_readme(self):
+        """METRIC_NAME_RE matches known good patterns."""
+        assert METRIC_NAME_RE.match("requests")
+        assert METRIC_NAME_RE.match("requests.total")
+        assert METRIC_NAME_RE.match("db.query.duration_ms")
+        assert not METRIC_NAME_RE.match("")
+        assert not METRIC_NAME_RE.match(" bad")
+        assert not METRIC_NAME_RE.match("1bad")
+        assert not METRIC_NAME_RE.match("bad name")
