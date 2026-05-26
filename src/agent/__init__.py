@@ -1,11 +1,11 @@
 """Agent lifecycle management module."""
 
-from .registry import AgentRegistry
+from .registry import AgentRegistry, AgentStatus, AgentAuthError
 from .executor import AgentExecutor
 from .runtime import AgentRuntime
 from .sandbox import AgentSandbox
 
-__all__ = ["AgentRegistry", "AgentExecutor", "AgentRuntime", "AgentSandbox"]
+__all__ = ["AgentRegistry", "AgentStatus", "AgentAuthError", "AgentExecutor", "AgentRuntime", "AgentSandbox"]
 
 # 2019-02-05T12:34:30 update
 
