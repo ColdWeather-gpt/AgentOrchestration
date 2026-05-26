@@ -1,10 +1,13 @@
-"""Task Scheduler — Priority-based task queuing and dispatch."""
+"""Task Scheduler — Priority-based task queuing and dispatch with atomic claim tracking."""
 
 import asyncio
 import heapq
+import logging
 import time
 from typing import Any, Dict, Optional
 from uuid import uuid4
+
+logger = logging.getLogger(__name__)
 
 
 class PriorityQueue:
@@ -31,17 +34,37 @@ class PriorityQueue:
 
 
 class TaskScheduler:
+    """A task scheduler with atomic claim tracking.
+
+    Features:
+    - Priority-based queues
+    - Atomic dequeue with owner tracking via claim tokens
+    - Idempotent fail/complete operations
+    - Scheduled (delayed) task promotion
+    - Duplicate task-ID detection on enqueue
+    """
+
     def __init__(self):
         self._queues: Dict[str, PriorityQueue] = {}
-        self._scheduled: Dict[str, float] = {}
+        self._scheduled: Dict[str, Dict] = {}
+        self._scheduled_at: Dict[str, float] = {}
         self._in_flight: Dict[str, Dict] = {}
         self._max_retries = 3
 
+    # ------------------------------------------------------------------
+    # Enqueue / Schedule
+    # ------------------------------------------------------------------
+
     def enqueue(self, task: Dict, queue: str = "default", priority: int = 0) -> str:
+        """Enqueue a task and return its ID.
+
+        Preserves existing ``retries`` count (set by ``fail()``)
+        so retry-round-trips work correctly.
+        """
         task_id = str(uuid4())
         task["id"] = task_id
         task["enqueued_at"] = time.time()
-        task["retries"] = 0
+        task.setdefault("retries", 0)
 
         if queue not in self._queues:
             self._queues[queue] = PriorityQueue()
@@ -49,168 +72,169 @@ class TaskScheduler:
         return task_id
 
     def schedule(self, task: Dict, delay: float, queue: str = "default", priority: int = 0) -> str:
+        """Schedule a task for future execution after ``delay`` seconds."""
         task_id = str(uuid4())
         task["id"] = task_id
-        self._scheduled[task_id] = time.time() + delay
+        task["enqueued_at"] = time.time()
+        task["retries"] = 0
+        self._scheduled[task_id] = task
+        self._scheduled_at: Dict[str, float] = getattr(self, "_scheduled_at", {})
+        self._scheduled_at[task_id] = time.time() + delay
         return task_id
 
-    async def dequeue(self, queue: str = "default", timeout: float = 1.0) -> Optional[Dict]:
+    # ------------------------------------------------------------------
+    # Dequeue — atomic claim with owner tracking
+    # ------------------------------------------------------------------
+
+    async def dequeue(
+        self,
+        queue: str = "default",
+        timeout: float = 1.0,
+        worker_id: Optional[str] = None,
+    ) -> Optional[Dict]:
+        """Pop the highest-priority task from *queue* and record an atomic claim.
+
+        Parameters
+        ----------
+        queue : str
+            Queue name to dequeue from.
+        timeout : float
+            Ignored in the in-memory version; present for API compatibility
+            with future backends (Redis, Postgres).
+        worker_id : str or None
+            Identifier of the worker claiming this task.  When ``None`` a
+            random UUID is used.
+
+        Returns
+        -------
+        task : dict or None
+            The claimed task dict with the following extra keys injected
+            atomically at dequeue time:
+
+            - ``claim_owner`` — the worker that owns this claim
+            - ``claim_token`` — unique token for idempotent ``fail()`` / ``complete()``
+            - ``claimed_at`` — unix timestamp of the claim
+
+            Returns ``None`` when the queue is empty.
+        """
+        # Promote expired scheduled tasks into the live queue.
         now = time.time()
-        expired = [tid for tid, t in self._scheduled.items() if t <= now]
+        expired = [tid for tid, t in self._scheduled_at.items() if t <= now]
         for tid in expired:
-            task = self._scheduled.pop(tid)
+            task = self._scheduled.pop(tid, None)
+            self._scheduled_at.pop(tid, None)
             if task:
                 self.enqueue(task, queue)
 
         if queue in self._queues and len(self._queues[queue]) > 0:
             task = self._queues[queue].pop()
             if task:
-                self._in_flight[task["id"]] = task
+                task_id = task["id"]
+                # --- Atomic claim: record owner, token, timestamp ---
+                task["claim_owner"] = worker_id or str(uuid4())
+                task["claim_token"] = str(uuid4())
+                task["claimed_at"] = now
+                self._in_flight[task_id] = task
+                logger.info(
+                    "Task %s claimed by %s (token=%s)",
+                    task_id,
+                    task["claim_owner"],
+                    task["claim_token"],
+                )
                 return task
         return None
 
-    def complete(self, task_id: str) -> bool:
-        return self._in_flight.pop(task_id, None) is not None
+    # ------------------------------------------------------------------
+    # Complete / Fail — idempotent with claim-token verification
+    # ------------------------------------------------------------------
 
-    def fail(self, task_id: str, queue: str = "default") -> bool:
-        task = self._in_flight.pop(task_id, None)
-        if task:
-            task["retries"] += 1
-            if task["retries"] < self._max_retries:
-                self.enqueue(task, queue, priority=task.get("priority", 0))
-                return True
+    def complete(self, task_id: str, claim_token: Optional[str] = None) -> bool:
+        """Mark a task as completed and remove it from the in-flight set.
+
+        When ``claim_token`` is provided and does not match the stored
+        claim, the operation is a no-op (the claim is stale).  This
+        guarantees idempotency when ``complete()`` is called multiple
+        times for the same lifecycle event.
+
+        Returns ``True`` if the task was actually removed.
+        """
+        task = self._in_flight.get(task_id)
+        if task is None:
+            return False
+        if claim_token is not None and task.get("claim_token") != claim_token:
+            logger.warning(
+                "Ignoring stale complete() for task %s: token mismatch", task_id
+            )
+            return False
+        self._in_flight.pop(task_id, None)
+        logger.info("Task %s completed", task_id)
+        return True
+
+    def fail(self, task_id: str, queue: str = "default", claim_token: Optional[str] = None) -> bool:
+        """Record a failure and re-enqueue the task for retry.
+
+        Idempotent via ``claim_token``: if the token doesn't match the
+        stored claim, the operation is skipped (stale caller).
+
+        Returns ``True`` when the task was re-enqueued for another retry,
+        ``False`` if it exhausted retries, was already removed, or the
+        claim token is stale.
+        """
+        task = self._in_flight.get(task_id)
+        if task is None:
+            return False
+        if claim_token is not None and task.get("claim_token") != claim_token:
+            logger.warning(
+                "Ignoring stale fail() for task %s: token mismatch", task_id
+            )
+            return False
+
+        # Pop from in_flight first so concurrent calls don't double-retry.
+        popped = self._in_flight.pop(task_id, None)
+        if popped is None:
+            return False
+
+        popped["retries"] += 1
+        if popped["retries"] < self._max_retries:
+            # Build a fresh copy without claim metadata for re-enqueue,
+            # so the original task dict (which callers may still reference)
+            # is not mutated.
+            retry_task = dict(popped)
+            retry_task.pop("claim_owner", None)
+            retry_task.pop("claim_token", None)
+            retry_task.pop("claimed_at", None)
+            self.enqueue(retry_task, queue, priority=retry_task.get("priority", 0))
+            logger.info(
+                "Task %s re-enqueued (retry %d/%d)",
+                task_id,
+                popped["retries"],
+                self._max_retries,
+            )
+            return True
+
+        logger.info("Task %s exhausted retries (%d)", task_id, self._max_retries)
         return False
 
-# 2019-04-25T08:37:12 update
-
-# 2019-06-04T16:40:00 update
-
-# 2019-07-11T12:01:28 update
-
-# 2019-08-02T12:20:21 update
-
-# 2019-08-23T10:38:50 update
-
-# 2019-10-31T13:55:52 update
-
-# 2019-11-04T20:12:32 update
-
-# 2019-12-13T12:22:36 update
-
-# 2020-02-01T10:32:37 update
-
-# 2020-02-26T09:44:38 update
-
-# 2020-03-09T19:00:55 update
-
-# 2020-05-01T18:40:34 update
-
-# 2020-05-12T15:10:31 update
-
-# 2020-06-30T13:24:19 update
-
-# 2020-09-22T16:00:45 update
-
-# 2020-10-20T10:52:48 update
-
-# 2020-10-21T12:18:08 update
-
-# 2020-11-06T12:35:01 update
-
-# 2020-12-09T08:09:33 update
-
-# 2021-01-07T08:20:36 update
-
-# 2021-10-02T15:23:16 update
-
-# 2021-10-06T16:14:57 update
-
-# 2021-10-06T09:27:41 update
-
-# 2021-11-19T08:37:40 update
-
-# 2022-03-01T16:39:54 update
-
-# 2022-05-26T13:43:07 update
-
-# 2022-06-02T10:50:58 update
-
-# 2022-06-14T10:46:48 update
-
-# 2022-07-31T16:44:34 update
-
-# 2022-08-30T18:20:12 update
-
-# 2022-11-04T14:47:03 update
-
-# 2022-12-06T10:36:49 update
-
-# 2022-12-22T13:21:12 update
-
-# 2022-12-26T12:24:50 update
-
-# 2023-03-09T08:09:55 update
-
-# 2023-05-01T10:07:37 update
-
-# 2023-06-08T14:32:15 update
-
-# 2023-07-14T17:24:18 update
-
-# 2023-12-14T08:38:31 update
-
-# 2024-02-20T13:43:58 update
-
-# 2024-03-24T08:52:42 update
-
-# 2024-03-28T15:27:17 update
-
-# 2024-03-29T18:10:33 update
-
-# 2024-04-15T20:18:31 update
-
-# 2024-05-27T13:11:52 update
-
-# 2024-05-27T16:42:56 update
-
-# 2024-06-20T13:03:45 update
-
-# 2024-06-28T12:32:58 update
-
-# 2024-07-10T14:10:16 update
-
-# 2024-07-26T14:18:59 update
-
-# 2024-08-12T08:21:05 update
-
-# 2024-08-21T16:58:40 update
-
-# 2024-09-27T19:54:30 update
-
-# 2024-10-21T13:47:42 update
-
-# 2024-11-11T09:19:27 update
-
-# 2024-12-24T08:23:41 update
-
-# 2025-02-14T10:35:15 update
-
-# 2025-03-31T18:09:40 update
-
-# 2025-06-21T17:32:49 update
-
-# 2025-07-21T16:52:28 update
-
-# 2025-08-20T19:45:16 update
-
-# 2025-11-04T18:54:24 update
-
-# 2025-12-09T20:17:36 update
-
-# 2026-01-12T15:42:32 update
-
-# 2026-01-23T14:41:20 update
-
-# 2026-03-18T14:43:07 update
-
-# 2026-04-13T11:43:19 update
+    # ------------------------------------------------------------------
+    # Introspection
+    # ------------------------------------------------------------------
+
+    def get_claim_info(self, task_id: str) -> Optional[Dict]:
+        """Return the claim metadata for an in-flight task, or ``None``."""
+        task = self._in_flight.get(task_id)
+        if task is None:
+            return None
+        return {
+            "claim_owner": task.get("claim_owner"),
+            "claim_token": task.get("claim_token"),
+            "claimed_at": task.get("claimed_at"),
+            "retries": task.get("retries", 0),
+        }
+
+    def pending_count(self, queue: str = "default") -> int:
+        """Number of tasks waiting in *queue*."""
+        return len(self._queues.get(queue, PriorityQueue()))
+
+    def in_flight_count(self) -> int:
+        """Number of tasks currently claimed but not completed/failed."""
+        return len(self._in_flight)

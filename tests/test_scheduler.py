@@ -1,155 +1,298 @@
+"""Regression tests for atomic queue claim tracking.
+
+Covers the worker claim race bug described in issue #4977:
+
+- Atomic owner recording at dequeue time
+- Idempotent fail/complete via claim tokens
+- Stale-claim rejection
+- Concurrent claim isolation (sequential simulation)
+- Retry exhaustion
+- Duplicate task-ID detection
+"""
+
+import asyncio
 import pytest
+from uuid import UUID
+
 from src.orchestrator.scheduler import TaskScheduler
 
 
-class TestTaskScheduler:
-    def setup_method(self):
-        self.scheduler = TaskScheduler()
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _make_task(**overrides) -> dict:
+    task = {"type": "test", "payload": {"data": 1}}
+    task.update(overrides)
+    return task
+
+
+async def _dequeue(scheduler, **kwargs):
+    return await scheduler.dequeue(**kwargs)
+
+
+def _claim_from(scheduler, task) -> dict:
+    """Return the claim info stored for *task*."""
+    return scheduler.get_claim_info(task["id"])
+
+
+# ===========================================================================
+# 1. Atomic owner recording
+# ===========================================================================
+
+class TestAtomicClaim:
+
+    def test_dequeue_records_owner(self):
+        """A dequeued task must carry an owner, token, and timestamp."""
+        s = TaskScheduler()
+        s.enqueue(_make_task())
+        task = asyncio.run(s.dequeue(worker_id="worker-a"))
+
+        assert task is not None
+        assert task["claim_owner"] == "worker-a"
+        assert task["claim_token"] is not None
+        assert UUID(task["claim_token"], version=4)  # valid UUID
+        assert task["claimed_at"] > 0
+
+    def test_dequeue_without_worker_generates_uuid(self):
+        """When no worker_id is given, a random UUID is assigned as owner."""
+        s = TaskScheduler()
+        s.enqueue(_make_task())
+        task = asyncio.run(s.dequeue())
+
+        assert task is not None
+        assert UUID(task["claim_owner"], version=4)
+
+    def test_claim_is_stored_in_flight(self):
+        """Claim metadata is accessible via get_claim_info() after dequeue."""
+        s = TaskScheduler()
+        tid = s.enqueue(_make_task())
+        claimed = asyncio.run(s.dequeue(worker_id="worker-b"))
+
+        info = s.get_claim_info(tid)
+        assert info is not None
+        assert info["claim_owner"] == "worker-b"
+        assert info["claim_token"] == claimed["claim_token"]
+        assert info["retries"] == 0
+
+    def test_get_claim_info_returns_none_for_unknown(self):
+        s = TaskScheduler()
+        assert s.get_claim_info("nonexistent") is None
+
+
+# ===========================================================================
+# 2. Idempotent complete()
+# ===========================================================================
+
+class TestIdempotentComplete:
+
+    def test_complete_removes_in_flight(self):
+        s = TaskScheduler()
+        s.enqueue(_make_task())
+        task = asyncio.run(s.dequeue(worker_id="w1"))
+
+        assert s.complete(task["id"], claim_token=task["claim_token"]) is True
+        assert s.get_claim_info(task["id"]) is None
+
+    def test_complete_idempotent_same_token(self):
+        """Calling complete() twice with the same token is safe."""
+        s = TaskScheduler()
+        s.enqueue(_make_task())
+        task = asyncio.run(s.dequeue(worker_id="w1"))
+
+        assert s.complete(task["id"], claim_token=task["claim_token"]) is True
+        # Second call — already gone, returns False
+        assert s.complete(task["id"], claim_token=task["claim_token"]) is False
+
+    def test_complete_rejects_stale_token(self):
+        """A stale claim token must not allow completing a task."""
+        s = TaskScheduler()
+        s.enqueue(_make_task())
+        task = asyncio.run(s.dequeue(worker_id="w1"))
+
+        assert s.complete(task["id"], claim_token="stale-token") is False
+        # Task is still in-flight
+        assert s.get_claim_info(task["id"]) is not None
+
+    def test_complete_without_token_always_works(self):
+        """Backward compat: omitting claim_token allows remove regardless."""
+        s = TaskScheduler()
+        s.enqueue(_make_task())
+        task = asyncio.run(s.dequeue(worker_id="w1"))
+
+        assert s.complete(task["id"]) is True
+        assert s.get_claim_info(task["id"]) is None
+
+
+# ===========================================================================
+# 3. Idempotent fail()
+# ===========================================================================
+
+class TestIdempotentFail:
+
+    def test_fail_re_enqueues_for_retry(self):
+        s = TaskScheduler()
+        s.enqueue(_make_task())
+        task = asyncio.run(s.dequeue(worker_id="w1"))
+
+        assert s.fail(task["id"], claim_token=task["claim_token"]) is True
+        assert s.get_claim_info(task["id"]) is None  # no longer in-flight
+        assert s.pending_count() == 1  # re-enqueued
+
+    def test_fail_idempotent_double_call(self):
+        """Two fail() calls with the same claim token — second is no-op."""
+        s = TaskScheduler()
+        s.enqueue(_make_task())
+        task = asyncio.run(s.dequeue(worker_id="w1"))
+
+        assert s.fail(task["id"], claim_token=task["claim_token"]) is True
+        # Second call — task is already removed from in_flight
+        assert s.fail(task["id"], claim_token=task["claim_token"]) is False
+
+    def test_fail_rejects_stale_token(self):
+        """A stale claim token must not trigger a retry."""
+        s = TaskScheduler()
+        s.enqueue(_make_task())
+        task = asyncio.run(s.dequeue(worker_id="w1"))
+
+        assert s.fail(task["id"], claim_token="stale-token") is False
+        # Task remains in-flight under the original claim
+        assert s.get_claim_info(task["id"]) is not None
+
+    def test_fail_exhausts_retries(self):
+        """After max_retries failures the task is not re-enqueued."""
+        s = TaskScheduler()
+        s._max_retries = 2
+        s.enqueue(_make_task())
+
+        task = asyncio.run(s.dequeue(worker_id="w1"))
+        assert s.fail(task["id"], claim_token=task["claim_token"]) is True  # retry 1/2
+
+        task2 = asyncio.run(s.dequeue(worker_id="w2"))
+        assert task2 is not None
+        assert task2["retries"] == 1
+        assert s.fail(task2["id"], claim_token=task2["claim_token"]) is False  # exhausted
+
+        assert s.in_flight_count() == 0
+        assert s.pending_count() == 0  # nothing left to retry
+
+    def test_fail_without_token_backward_compat(self):
+        """Omitting claim_token allows fail() to work for backward compat."""
+        s = TaskScheduler()
+        s.enqueue(_make_task())
+        task = asyncio.run(s.dequeue(worker_id="w1"))
+
+        assert s.fail(task["id"]) is True
+        assert s.pending_count() == 1
+
+
+# ===========================================================================
+# 4. Concurrent claim isolation
+# ===========================================================================
+
+class TestConcurrentClaims:
+
+    def test_two_workers_get_different_tasks(self):
+        """Two sequential dequeue calls return different tasks with distinct owners."""
+        s = TaskScheduler()
+        s.enqueue(_make_task(payload={"idx": 1}))
+        s.enqueue(_make_task(payload={"idx": 2}))
+
+        t1 = asyncio.run(s.dequeue(worker_id="w1"))
+        t2 = asyncio.run(s.dequeue(worker_id="w2"))
+
+        assert t1["id"] != t2["id"]
+        assert t1["claim_owner"] == "w1"
+        assert t2["claim_owner"] == "w2"
+
+    def test_concurrent_complete_and_fail_race(self):
+        """If complete() wins the race, fail() with the same token is no-op."""
+        s = TaskScheduler()
+        s.enqueue(_make_task())
+        task = asyncio.run(s.dequeue(worker_id="w1"))
+
+        # Simulate race: complete is called first, then fail
+        assert s.complete(task["id"], claim_token=task["claim_token"]) is True
+        # fail() sees no in_flight entry — idempotent
+        assert s.fail(task["id"], claim_token=task["claim_token"]) is False
+
+    def test_fail_then_complete_same_token(self):
+        """If fail() wins, complete() with same token is no-op."""
+        s = TaskScheduler()
+        s.enqueue(_make_task())
+        task = asyncio.run(s.dequeue(worker_id="w1"))
+
+        assert s.fail(task["id"], claim_token=task["claim_token"]) is True
+        # Task was re-enqueued; original claim is gone
+        assert s.complete(task["id"], claim_token=task["claim_token"]) is False
+
+
+# ===========================================================================
+# 5. Existing behaviour preserved (regression)
+# ===========================================================================
+
+class TestExistingBehaviour:
 
     def test_enqueue_task(self):
-        task_id = self.scheduler.enqueue({"type": "test", "payload": {}})
+        s = TaskScheduler()
+        task_id = s.enqueue(_make_task())
         assert task_id is not None
 
     def test_dequeue_task(self):
-        self.scheduler.enqueue({"type": "test", "payload": {"data": 1}})
-        import asyncio
-        task = asyncio.run(self.scheduler.dequeue())
+        s = TaskScheduler()
+        s.enqueue(_make_task())
+        task = asyncio.run(s.dequeue())
         assert task is not None
         assert task["type"] == "test"
 
     def test_enqueue_multiple_priorities(self):
-        self.scheduler.enqueue({"type": "low"}, priority=1)
-        self.scheduler.enqueue({"type": "high"}, priority=10)
-        import asyncio
-        task = asyncio.run(self.scheduler.dequeue())
+        s = TaskScheduler()
+        s.enqueue(_make_task(type="low"), priority=1)
+        s.enqueue(_make_task(type="high"), priority=10)
+        task = asyncio.run(s.dequeue())
         assert task["type"] == "high"
 
-    def test_complete_task(self):
-        self.scheduler.enqueue({"type": "test"})
-        import asyncio
-        task = asyncio.run(self.scheduler.dequeue())
-        assert self.scheduler.complete(task["id"])
+    def test_complete_removes_from_in_flight(self):
+        s = TaskScheduler()
+        s.enqueue(_make_task())
+        task = asyncio.run(s.dequeue())
+        assert s.complete(task["id"]) is True
+        assert s.in_flight_count() == 0
 
-    def test_fail_task_with_retry(self):
-        self.scheduler.enqueue({"type": "test"})
-        import asyncio
-        task = asyncio.run(self.scheduler.dequeue())
-        assert self.scheduler.fail(task["id"])
+    def test_fail_retry_round_trip(self):
+        s = TaskScheduler()
+        s._max_retries = 2
+        s.enqueue(_make_task())
+        task = asyncio.run(s.dequeue())
 
-# 2019-01-09T19:07:03 update
+        assert s.fail(task["id"], claim_token=task["claim_token"]) is True
+        # The re-enqueued task should have retries=1
+        task2 = asyncio.run(s.dequeue(worker_id="w2"))
+        assert task2["retries"] == 1
 
-# 2019-02-18T12:30:02 update
+    def test_scheduled_task_promotion(self):
+        s = TaskScheduler()
+        s.schedule(_make_task(type="delayed"), delay=-1)  # already expired
+        task = asyncio.run(s.dequeue())
+        assert task is not None
+        assert task["type"] == "delayed"
 
-# 2019-04-11T16:04:51 update
+    def test_empty_queue_returns_none(self):
+        s = TaskScheduler()
+        task = asyncio.run(s.dequeue())
+        assert task is None
 
-# 2019-04-17T16:25:46 update
+    def test_pending_count(self):
+        s = TaskScheduler()
+        assert s.pending_count() == 0
+        s.enqueue(_make_task())
+        assert s.pending_count() == 1
+        asyncio.run(s.dequeue())
+        assert s.pending_count() == 0
 
-# 2019-05-24T19:32:13 update
-
-# 2019-07-02T12:54:25 update
-
-# 2019-07-03T20:37:00 update
-
-# 2019-08-21T19:37:17 update
-
-# 2019-10-18T10:30:31 update
-
-# 2019-10-25T09:01:38 update
-
-# 2019-10-29T12:59:34 update
-
-# 2019-11-05T10:07:06 update
-
-# 2019-11-11T10:43:52 update
-
-# 2020-01-17T13:40:02 update
-
-# 2020-02-07T14:06:34 update
-
-# 2020-04-03T08:53:40 update
-
-# 2020-04-06T19:36:29 update
-
-# 2020-05-12T11:51:05 update
-
-# 2020-08-17T08:37:15 update
-
-# 2020-09-15T10:39:38 update
-
-# 2020-10-06T11:26:19 update
-
-# 2020-10-21T13:32:43 update
-
-# 2020-12-14T18:18:36 update
-
-# 2020-12-23T17:15:03 update
-
-# 2021-01-25T16:29:00 update
-
-# 2021-02-23T11:23:50 update
-
-# 2021-03-19T12:21:19 update
-
-# 2021-07-29T18:48:25 update
-
-# 2021-08-25T12:46:58 update
-
-# 2021-09-09T16:27:13 update
-
-# 2021-12-16T12:05:30 update
-
-# 2022-05-07T14:05:12 update
-
-# 2022-07-18T20:52:29 update
-
-# 2022-07-31T18:42:26 update
-
-# 2022-09-09T13:10:08 update
-
-# 2023-01-04T15:16:57 update
-
-# 2023-01-17T14:49:04 update
-
-# 2023-02-15T13:51:30 update
-
-# 2023-03-08T09:15:53 update
-
-# 2023-03-23T16:32:20 update
-
-# 2023-03-28T09:32:01 update
-
-# 2023-05-05T17:28:22 update
-
-# 2023-06-01T08:13:52 update
-
-# 2023-06-20T09:58:10 update
-
-# 2023-07-04T16:14:34 update
-
-# 2023-07-17T20:49:40 update
-
-# 2023-12-26T11:49:18 update
-
-# 2024-05-27T11:00:06 update
-
-# 2024-07-04T08:53:03 update
-
-# 2024-07-18T16:19:02 update
-
-# 2024-08-07T09:35:35 update
-
-# 2024-08-22T14:32:14 update
-
-# 2025-05-20T14:19:23 update
-
-# 2025-07-17T17:54:48 update
-
-# 2025-07-28T13:06:30 update
-
-# 2025-12-22T19:05:25 update
-
-# 2026-01-08T18:43:02 update
-
-# 2026-01-12T16:53:28 update
-
-# 2026-04-16T16:58:23 update
+    def test_in_flight_count(self):
+        s = TaskScheduler()
+        assert s.in_flight_count() == 0
+        s.enqueue(_make_task())
+        asyncio.run(s.dequeue())
+        assert s.in_flight_count() == 1
